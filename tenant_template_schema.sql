@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict eKZskOBtaZjvSVKlAaBmZO9Ue4A7ASOG94EiDbntrkenfdyUB9PoFsorI7WgVTP
+\restrict VEbzxTwYZighATghtoC7wVTsw3HWwqDg3Tmq99D3kecEjKF2cIoNnxcyb2NOt7n
 
 -- Dumped from database version 16.14 (Ubuntu 16.14-1.pgdg22.04+1)
 -- Dumped by pg_dump version 16.14 (Ubuntu 16.14-1.pgdg22.04+1)
@@ -2888,6 +2888,89 @@ BEGIN
            detalle = NULLIF(btrim(COALESCE(p_detalle, '')), ''), desde = p_desde, vigente = COALESCE(p_vigente, TRUE), updated_at = NOW()
      WHERE id = p_id AND empresa_id = p_empresa_id AND deleted_at IS NULL;
     RETURN FOUND;
+END; $$;
+
+
+--
+-- Name: sp_cli_cobro_get(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_cli_cobro_get(p_empresa_id bigint, p_id bigint) RETURNS TABLE(id bigint, paciente_id bigint, fecha timestamp without time zone, paciente_nombre character varying, cliente_nombre character varying, es_animal boolean, funcionario_nombre character varying)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT k.id, k.paciente_id, k.fecha, btrim(p.nombre || ' ' || COALESCE(p.apellidos, ''))::VARCHAR, c.name::VARCHAR,
+           (p.tipo = 'animal'), f.name::VARCHAR
+    FROM cli_consultas k
+    JOIN cli_pacientes p ON p.id = k.paciente_id
+    LEFT JOIN clients c ON c.id = p.cliente_id
+    LEFT JOIN funcionarios f ON f.id = k.funcionario_id
+    WHERE k.id = p_id AND k.empresa_id = p_empresa_id AND k.deleted_at IS NULL AND k.estado = 'firmada' AND k.documento_id IS NULL;
+END; $$;
+
+
+--
+-- Name: sp_cli_cobro_lineas(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_cli_cobro_lineas(p_empresa_id bigint, p_consulta_id bigint) RETURNS TABLE(id bigint, tipo character varying, item_id bigint, descripcion character varying, cantidad numeric, precio_unitario numeric)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT s.id, s.tipo, s.item_id, s.descripcion, s.cantidad, s.precio_unitario
+    FROM cli_consulta_servicios s
+    JOIN cli_consultas k ON k.id = s.consulta_id AND k.empresa_id = s.empresa_id
+    WHERE s.empresa_id = p_empresa_id AND s.consulta_id = p_consulta_id
+      AND k.deleted_at IS NULL AND k.estado = 'firmada' AND k.documento_id IS NULL
+    ORDER BY s.id;
+END; $$;
+
+
+--
+-- Name: sp_cli_cobro_pendientes(bigint, integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_cli_cobro_pendientes(p_empresa_id bigint, p_limit integer DEFAULT 100, p_offset integer DEFAULT 0) RETURNS TABLE(id bigint, fecha timestamp without time zone, paciente_nombre character varying, cliente_nombre character varying, es_animal boolean, funcionario_nombre character varying, lineas bigint, subtotal numeric, total bigint)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT k.id, k.fecha, btrim(p.nombre || ' ' || COALESCE(p.apellidos, ''))::VARCHAR, c.name::VARCHAR, (p.tipo = 'animal'),
+           f.name::VARCHAR, s.lineas, s.subtotal, COUNT(*) OVER ()
+    FROM cli_consultas k
+    JOIN cli_pacientes p ON p.id = k.paciente_id
+    LEFT JOIN clients c ON c.id = p.cliente_id
+    LEFT JOIN funcionarios f ON f.id = k.funcionario_id
+    JOIN LATERAL (SELECT COUNT(*) AS lineas, SUM(x.cantidad * x.precio_unitario) AS subtotal
+                    FROM cli_consulta_servicios x WHERE x.consulta_id = k.id AND x.empresa_id = k.empresa_id) s ON s.lineas > 0
+    WHERE k.empresa_id = p_empresa_id AND k.deleted_at IS NULL AND k.estado = 'firmada' AND k.documento_id IS NULL
+    ORDER BY k.fecha DESC, k.id DESC
+    LIMIT LEAST(GREATEST(COALESCE(p_limit, 100), 1), 200) OFFSET GREATEST(COALESCE(p_offset, 0), 0);
+END; $$;
+
+
+--
+-- Name: sp_cli_cobro_receptor(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_cli_cobro_receptor(p_empresa_id bigint, p_consulta_id bigint) RETURNS TABLE(cliente_id bigint, nombre character varying, tipo_id character varying, numero_id character varying, correo character varying, telefono character varying, provincia character varying, canton character varying, distrito character varying, otras_senas text, dias_credito integer, porcentaje_descuento numeric)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT c.id, COALESCE(c.name, c.legal_name)::VARCHAR, c.tax_id_type::VARCHAR, c.tax_id::VARCHAR, c.email::VARCHAR, c.phone::VARCHAR,
+           c.province_code::VARCHAR, c.canton_code::VARCHAR, c.district_code::VARCHAR, c.address, COALESCE(c.dias_credito, 0),
+           COALESCE(c.porcentaje_descuento, 0)
+    FROM cli_consultas k
+    JOIN cli_pacientes p ON p.id = k.paciente_id AND p.empresa_id = k.empresa_id
+    JOIN clients c ON c.id = p.cliente_id
+    WHERE k.id = p_consulta_id AND k.empresa_id = p_empresa_id AND k.deleted_at IS NULL AND c.deleted_at IS NULL;
 END; $$;
 
 
@@ -17219,7 +17302,7 @@ CREATE TABLE public.cli_accesos (
     accion character varying(25) NOT NULL,
     ip character varying(45),
     created_at timestamp without time zone DEFAULT now() NOT NULL,
-    CONSTRAINT cli_accesos_accion_check CHECK (((accion)::text = ANY ((ARRAY['ver_expediente'::character varying, 'ver_consulta'::character varying, 'descargar_adjunto'::character varying, 'listar_pacientes'::character varying, 'ver_documento'::character varying, 'ver_dental'::character varying, 'ver_veterinaria'::character varying])::text[])))
+    CONSTRAINT cli_accesos_accion_check CHECK (((accion)::text = ANY ((ARRAY['ver_expediente'::character varying, 'ver_consulta'::character varying, 'descargar_adjunto'::character varying, 'listar_pacientes'::character varying, 'ver_documento'::character varying, 'ver_dental'::character varying, 'ver_veterinaria'::character varying, 'cobrar'::character varying])::text[])))
 );
 
 
@@ -31392,5 +31475,5 @@ ALTER TABLE ONLY public.sucursal_bodegas
 -- PostgreSQL database dump complete
 --
 
-\unrestrict eKZskOBtaZjvSVKlAaBmZO9Ue4A7ASOG94EiDbntrkenfdyUB9PoFsorI7WgVTP
+\unrestrict VEbzxTwYZighATghtoC7wVTsw3HWwqDg3Tmq99D3kecEjKF2cIoNnxcyb2NOt7n
 
