@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict VEbzxTwYZighATghtoC7wVTsw3HWwqDg3Tmq99D3kecEjKF2cIoNnxcyb2NOt7n
+\restrict Ogl4mX8ElDr0Kk6KNCvXPF3Z8rZXmSbDDnfymMI6sFDjeJ87iFkhOx3owItimq5
 
 -- Dumped from database version 16.14 (Ubuntu 16.14-1.pgdg22.04+1)
 -- Dumped by pg_dump version 16.14 (Ubuntu 16.14-1.pgdg22.04+1)
@@ -2215,6 +2215,162 @@ CREATE FUNCTION public.sp_agenda_evento_update(p_id bigint, p_empresa_id bigint,
                 GET DIAGNOSTICS v_rows = ROW_COUNT;
                 RETURN v_rows > 0;
             END; $$;
+
+
+--
+-- Name: sp_agenda_serie_citas(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_citas(p_serie_id bigint, p_empresa_id bigint) RETURNS TABLE(evento_id bigint, titulo character varying, fecha_inicio timestamp without time zone, fecha_fin timestamp without time zone, todo_el_dia boolean, estado character varying, es_futura boolean, tiene_facturados boolean)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT e.id, e.titulo, e.fecha_inicio, e.fecha_fin, e.todo_el_dia, e.estado::VARCHAR,
+           e.fecha_inicio >= NOW()::timestamp,
+           e.documento_id IS NOT NULL OR EXISTS (
+               SELECT 1 FROM agenda_evento_lineas l
+                WHERE l.evento_id = e.id AND fn_agenda_linea_estado(l.estado, l.documento_id) = 'facturado')
+      FROM agenda_eventos e
+     WHERE e.serie_id = p_serie_id AND e.empresa_id = p_empresa_id AND e.deleted_at IS NULL
+     ORDER BY e.fecha_inicio, e.id;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_create(bigint, bigint, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_create(p_empresa_id bigint, p_user_id bigint, p_regla jsonb) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+DECLARE v_id BIGINT;
+BEGIN
+    INSERT INTO agenda_series (empresa_id, user_id, regla)
+    VALUES (p_empresa_id, p_user_id, p_regla)
+    RETURNING agenda_series.id INTO v_id;
+    RETURN v_id;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_de_evento(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_de_evento(p_evento_id bigint, p_empresa_id bigint) RETURNS TABLE(serie_id bigint, regla jsonb, total bigint, posicion bigint)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    RETURN QUERY
+    SELECT s.id, s.regla,
+           (SELECT COUNT(*) FROM agenda_eventos x
+             WHERE x.serie_id = s.id AND x.deleted_at IS NULL AND x.estado <> 'cancelado'),
+           (SELECT COUNT(*) FROM agenda_eventos x
+             WHERE x.serie_id = s.id AND x.deleted_at IS NULL AND x.estado <> 'cancelado'
+               AND (x.fecha_inicio, x.id) <= (e.fecha_inicio, e.id))
+      FROM agenda_eventos e
+      JOIN agenda_series s ON s.id = e.serie_id AND s.empresa_id = p_empresa_id
+     WHERE e.id = p_evento_id AND e.empresa_id = p_empresa_id AND e.deleted_at IS NULL;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_desplazar(bigint, bigint, timestamp without time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_desplazar(p_evento_id bigint, p_empresa_id bigint, p_nuevo_inicio timestamp without time zone) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_inicio TIMESTAMP;
+    v_delta  INTERVAL;
+BEGIN
+    SELECT e.fecha_inicio INTO v_inicio FROM agenda_eventos e
+     WHERE e.id = p_evento_id AND e.empresa_id = p_empresa_id AND e.deleted_at IS NULL
+       AND e.serie_id IS NOT NULL AND e.estado <> 'cancelado'
+     FOR UPDATE;
+    IF NOT FOUND THEN RETURN FALSE; END IF;
+
+    IF EXISTS (SELECT 1 FROM agenda_evento_lineas l
+                WHERE l.evento_id = p_evento_id AND fn_agenda_linea_estado(l.estado, l.documento_id) = 'facturado') THEN
+        RAISE EXCEPTION 'CITA_BLOQUEADA: La cita tiene servicios facturados y no se puede mover.';
+    END IF;
+    PERFORM fn_valida_evento_no_pasado(v_inicio);
+
+    v_delta := p_nuevo_inicio - v_inicio;
+    UPDATE agenda_evento_lineas SET fecha_inicio = fecha_inicio + v_delta, fecha_fin = fecha_fin + v_delta, updated_at = NOW()
+     WHERE evento_id = p_evento_id;
+    UPDATE agenda_eventos SET fecha_inicio = fecha_inicio + v_delta, fecha_fin = fecha_fin + v_delta, updated_at = NOW()
+     WHERE id = p_evento_id;
+    RETURN TRUE;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_update_regla(bigint, bigint, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_update_regla(p_serie_id bigint, p_empresa_id bigint, p_regla jsonb) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    UPDATE agenda_series SET regla = p_regla, updated_at = NOW()
+     WHERE id = p_serie_id AND empresa_id = p_empresa_id;
+    RETURN FOUND;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_validar_evento(bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_validar_evento(p_evento_id bigint, p_empresa_id bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_e RECORD;
+    v_l RECORD;
+BEGIN
+    SELECT e.sucursal_id, e.fecha_inicio, e.fecha_fin, e.todo_el_dia INTO v_e FROM agenda_eventos e
+     WHERE e.id = p_evento_id AND e.empresa_id = p_empresa_id AND e.deleted_at IS NULL;
+    IF NOT FOUND THEN RETURN; END IF;
+
+    PERFORM fn_valida_evento_no_pasado(v_e.fecha_inicio);
+    PERFORM fn_valida_horario_sucursal(v_e.sucursal_id, v_e.fecha_inicio, v_e.fecha_fin, v_e.todo_el_dia);
+
+    FOR v_l IN
+        SELECT l.funcionario_id, l.espacio_id, l.fecha_inicio, l.fecha_fin FROM agenda_evento_lineas l
+         WHERE l.evento_id = p_evento_id AND fn_agenda_linea_estado(l.estado, l.documento_id) = 'pendiente'
+         ORDER BY l.espacio_id NULLS LAST, l.id
+    LOOP
+        IF v_l.funcionario_id IS NOT NULL THEN
+            PERFORM fn_valida_horario_funcionario(v_l.funcionario_id, v_l.fecha_inicio, v_l.fecha_fin, v_e.todo_el_dia);
+        END IF;
+        PERFORM fn_valida_espacio_libre(v_l.espacio_id, v_l.fecha_inicio, v_l.fecha_fin, NULL, p_evento_id);
+    END LOOP;
+END; $$;
+
+
+--
+-- Name: sp_agenda_serie_vincular(bigint, bigint, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sp_agenda_serie_vincular(p_evento_id bigint, p_serie_id bigint, p_empresa_id bigint) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+BEGIN
+    UPDATE agenda_eventos SET serie_id = p_serie_id
+     WHERE id = p_evento_id AND empresa_id = p_empresa_id
+       AND EXISTS (SELECT 1 FROM agenda_series s WHERE s.id = p_serie_id AND s.empresa_id = p_empresa_id);
+    RETURN FOUND;
+END; $$;
 
 
 --
@@ -16826,6 +16982,7 @@ CREATE TABLE public.agenda_eventos (
     cancelado_at timestamp without time zone,
     cancelado_por bigint,
     cancelado_por_nombre character varying(150),
+    serie_id bigint,
     CONSTRAINT chk_agenda_evento_estado CHECK (((estado)::text = ANY ((ARRAY['agendado'::character varying, 'confirmado'::character varying, 'cancelado'::character varying, 'completado'::character varying])::text[])))
 );
 
@@ -16884,6 +17041,76 @@ CREATE SEQUENCE public.agenda_eventos_id_seq
 --
 
 ALTER SEQUENCE public.agenda_eventos_id_seq OWNED BY public.agenda_eventos.id;
+
+
+--
+-- Name: agenda_series; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agenda_series (
+    id bigint NOT NULL,
+    empresa_id bigint NOT NULL,
+    user_id bigint,
+    regla jsonb NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    updated_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: agenda_series_auditoria; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.agenda_series_auditoria (
+    id bigint NOT NULL,
+    tabla character varying(50) DEFAULT 'agenda_series'::character varying NOT NULL,
+    operacion character varying(10) NOT NULL,
+    registro_id bigint NOT NULL,
+    datos_antes jsonb,
+    datos_despues jsonb,
+    usuario_bd character varying(100) DEFAULT CURRENT_USER NOT NULL,
+    app_user_id bigint,
+    ip_address character varying(45),
+    created_at timestamp without time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: agenda_series_auditoria_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.agenda_series_auditoria_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: agenda_series_auditoria_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.agenda_series_auditoria_id_seq OWNED BY public.agenda_series_auditoria.id;
+
+
+--
+-- Name: agenda_series_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.agenda_series_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: agenda_series_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.agenda_series_id_seq OWNED BY public.agenda_series.id;
 
 
 --
@@ -24909,6 +25136,20 @@ ALTER TABLE ONLY public.agenda_eventos_auditoria ALTER COLUMN id SET DEFAULT nex
 
 
 --
+-- Name: agenda_series id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agenda_series ALTER COLUMN id SET DEFAULT nextval('public.agenda_series_id_seq'::regclass);
+
+
+--
+-- Name: agenda_series_auditoria id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agenda_series_auditoria ALTER COLUMN id SET DEFAULT nextval('public.agenda_series_auditoria_id_seq'::regclass);
+
+
+--
 -- Name: bitacora_api id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -26344,6 +26585,22 @@ ALTER TABLE ONLY public.agenda_eventos_auditoria
 
 ALTER TABLE ONLY public.agenda_eventos
     ADD CONSTRAINT agenda_eventos_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agenda_series_auditoria agenda_series_auditoria_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agenda_series_auditoria
+    ADD CONSTRAINT agenda_series_auditoria_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: agenda_series agenda_series_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agenda_series
+    ADD CONSTRAINT agenda_series_pkey PRIMARY KEY (id);
 
 
 --
@@ -28374,6 +28631,20 @@ CREATE INDEX idx_agenda_eventos_empresa_fecha ON public.agenda_eventos USING btr
 
 
 --
+-- Name: idx_agenda_eventos_serie; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_agenda_eventos_serie ON public.agenda_eventos USING btree (serie_id, fecha_inicio) WHERE (serie_id IS NOT NULL);
+
+
+--
+-- Name: idx_agenda_series_auditoria_registro; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_agenda_series_auditoria_registro ON public.agenda_series_auditoria USING btree (registro_id, created_at DESC);
+
+
+--
 -- Name: idx_bitacora_created_at; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -30005,6 +30276,13 @@ CREATE TRIGGER trg_agenda_eventos_auditoria AFTER INSERT OR DELETE OR UPDATE ON 
 
 
 --
+-- Name: agenda_series trg_agenda_series_auditoria; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_agenda_series_auditoria AFTER INSERT OR DELETE OR UPDATE ON public.agenda_series FOR EACH ROW EXECUTE FUNCTION public.fn_auditoria_generica();
+
+
+--
 -- Name: bodega_productos trg_bodega_productos_auditoria; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -30605,6 +30883,14 @@ CREATE TRIGGER trg_sucursal_contacto_auditoria AFTER INSERT OR DELETE OR UPDATE 
 
 ALTER TABLE ONLY public.agenda_evento_lineas
     ADD CONSTRAINT agenda_evento_lineas_espacio_id_fkey FOREIGN KEY (espacio_id) REFERENCES public.agenda_espacios(id);
+
+
+--
+-- Name: agenda_eventos agenda_eventos_serie_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.agenda_eventos
+    ADD CONSTRAINT agenda_eventos_serie_id_fkey FOREIGN KEY (serie_id) REFERENCES public.agenda_series(id);
 
 
 --
@@ -31475,5 +31761,5 @@ ALTER TABLE ONLY public.sucursal_bodegas
 -- PostgreSQL database dump complete
 --
 
-\unrestrict VEbzxTwYZighATghtoC7wVTsw3HWwqDg3Tmq99D3kecEjKF2cIoNnxcyb2NOt7n
+\unrestrict Ogl4mX8ElDr0Kk6KNCvXPF3Z8rZXmSbDDnfymMI6sFDjeJ87iFkhOx3owItimq5
 
